@@ -1,0 +1,15 @@
+{
+  "SHEETEXPORT.Button": "Export Sheet",
+  "SHEETEXPORT.Title": "Export Character Sheet",
+  "SHEETEXPORT.Prompt": "Choose a format for {name}:",
+  "SHEETEXPORT.Markdown": "Markdown (.md)",
+  "SHEETEXPORT.HTML": "HTML (.html)",
+  "SHEETEXPORT.Print": "Print / Save as PDF",
+  "SHEETEXPORT.JSON": "JSON (.json)",
+  "SHEETEXPORT.IncludeDescriptions": "Include item descriptions",
+  "SHEETEXPORT.Exported": "Exported {name} as {format}.",
+  "SHEETEXPORT.PopupBlocked": "Your browser blocked the print window. Allow pop-ups for Foundry and try again.",
+  "SHEETEXPORT.BulkExport": "Export all characters (Markdown)",
+  "SHEETEXPORT.SettingDefaultFormat": "Default export format",
+  "SHEETEXPORT.SettingDefaultFormatHint": "The format pre-selected in the export dialog."
+}
