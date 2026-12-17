@@ -544,11 +544,16 @@ function addContextOption(options) {
     const id = el?.dataset.entryId ?? el?.dataset.documentId;
     return game.actors.get(id);
   };
+  const canExport = (li) => actorFrom(li)?.testUserPermission(game.user, "OBSERVER") ?? false;
   options.push({
-    name: "SHEETEXPORT.Button",
+    // Foundry v14 entry format
     label: "SHEETEXPORT.Button",
     icon: '<i class="fa-solid fa-file-export"></i>',
-    condition: (li) => actorFrom(li)?.testUserPermission(game.user, "OBSERVER") ?? false,
+    visible: canExport,
+    onClick: (_event, li) => promptExport(actorFrom(li)),
+    // Foundry v12/v13 entry format
+    name: "SHEETEXPORT.Button",
+    condition: canExport,
     callback: (li) => promptExport(actorFrom(li))
   });
 }

@@ -23,7 +23,7 @@ To install by hand instead, download `sheet-exporter.zip` from the [latest relea
 
 ## Use
 
-- Open a character sheet and click **Export Sheet** in the header. On v13 sheets it's in the ⋮ controls menu.
+- Open a character sheet and click **Export Sheet** in the header. On v13 and v14 sheets it's in the ⋮ controls menu.
 - Or right-click an actor in the Actors sidebar and choose **Export Sheet**.
 - Players can export any actor they have at least Observer permission on.
 - Set the format that's selected by default under *Configure Settings → Character Sheet Exporter*.
@@ -38,4 +38,4 @@ api.exportAll({ type: "character" });                              // every visi
 
 ## Compatibility
 
-Foundry v12 and v13.
+Foundry v12, v13 and v14.
