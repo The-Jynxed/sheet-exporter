@@ -1,8 +1,8 @@
 {
   "id": "sheet-exporter",
   "title": "Character Sheet Exporter",
-  "description": "Export actor character sheets to Markdown, printable HTML (save as PDF), or JSON. Works with any game system, with richer output for D&D 5e and Pathfinder 2e.",
-  "version": "1.0.1",
+  "description": "Export actor character sheets to Markdown, HTML, PDF, or JSON. PDFs download as a file; nothing is sent to a printer. Works with any game system, with richer output for D&D 5e and Pathfinder 2e.",
+  "version": "1.1.0",
   "authors": [
     {
       "name": "jynxedlove"
@@ -14,7 +14,7 @@
   },
   "url": "https://github.com/The-Jynxed/sheet-exporter",
   "manifest": "https://github.com/The-Jynxed/sheet-exporter/releases/latest/download/module.json",
-  "download": "https://github.com/The-Jynxed/sheet-exporter/releases/download/v1.0.1/sheet-exporter.zip",
+  "download": "https://github.com/The-Jynxed/sheet-exporter/releases/download/v1.1.0/sheet-exporter.zip",
   "esmodules": [
     "scripts/main.js"
   ],

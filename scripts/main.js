@@ -1,14 +1,15 @@
 /**
- * Character Sheet Exporter for Foundry VTT (v12–v13).
+ * Character Sheet Exporter for Foundry VTT (v12–v14).
  *
  * Adds an "Export Sheet" button to actor sheet headers and the Actors sidebar
- * context menu. Exports to Markdown, standalone HTML, a print view (save as PDF),
- * or JSON. Has dedicated extractors for dnd5e and pf2e, and a generic fallback
- * that works with any system.
+ * context menu. Exports to Markdown, standalone HTML, a PDF file download, or
+ * JSON. Nothing in this module opens a print dialog or calls window.print().
+ * Has dedicated extractors for dnd5e and pf2e, and a generic fallback that
+ * works with any system.
  */
 
 const MODULE_ID = "sheet-exporter";
-const FORMATS = ["markdown", "html", "print", "json"];
+const FORMATS = ["markdown", "html", "pdf", "json"];
 
 /* -------------------------------------------- */
 /*  Small helpers                               */
@@ -55,14 +56,17 @@ function sanitizeHTML(html) {
   return div.innerHTML;
 }
 
-/** Convert HTML to readable plain text / light Markdown. */
-function htmlToText(html) {
+/** Convert HTML to readable plain text (markdown: false) or light Markdown. */
+function htmlToText(html, { markdown = true } = {}) {
   const div = document.createElement("div");
   div.innerHTML = stripEnrichers(html);
+  div.querySelectorAll("script, style").forEach((el) => el.remove());
   div.querySelectorAll("br").forEach((el) => el.replaceWith("\n"));
   div.querySelectorAll("li").forEach((el) => el.prepend("- "));
-  div.querySelectorAll("strong, b").forEach((el) => el.replaceWith(`**${el.textContent}**`));
-  div.querySelectorAll("em, i").forEach((el) => el.replaceWith(`*${el.textContent}*`));
+  if (markdown) {
+    div.querySelectorAll("strong, b").forEach((el) => el.replaceWith(`**${el.textContent}**`));
+    div.querySelectorAll("em, i").forEach((el) => el.replaceWith(`*${el.textContent}*`));
+  }
   div.querySelectorAll("p, div, li, h1, h2, h3, h4, h5, h6, tr").forEach((el) => el.append("\n"));
   return div.textContent.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -338,7 +342,7 @@ export function toMarkdown(d, { descriptions = true } = {}) {
   return out.join("\n");
 }
 
-export function toHTML(d, { descriptions = true, autoPrint = false } = {}) {
+export function toHTML(d, { descriptions = true } = {}) {
   const e = escapeHTML;
   const summary = d.summary.map((r) => `<div class="stat"><span>${e(r.label)}</span><strong>${e(r.value)}</strong></div>`).join("");
   const abilities = d.abilities.map((a) => `<div class="ability"><span>${e(a.label)}</span><strong>${e(isBlank(a.score) ? a.mod : a.score)}</strong>${isBlank(a.score) ? "" : `<em>${e(a.mod)}</em>`}</div>`).join("");
@@ -398,9 +402,299 @@ export function toHTML(d, { descriptions = true, autoPrint = false } = {}) {
   ${bio}
   <footer>Exported from Foundry VTT · ${e(d.exported)}</footer>
 </main>
-${autoPrint ? `<script>window.addEventListener("load", () => setTimeout(() => window.print(), 300));<\/script>` : ""}
 </body>
 </html>`;
+}
+
+/* -------------------------------------------- */
+/*  PDF renderer (file download, no printing)    */
+/* -------------------------------------------- */
+
+/*
+ * The PDF is drawn directly from the sheet data with the bundled jsPDF library
+ * (lib/jspdf.umd.min.js, MIT licence). It is built in memory and handed to the
+ * browser as a normal file download. No new window, no print dialog, no CDN.
+ */
+
+let jsPDFLoading = null;
+
+/** Load the bundled jsPDF once, on first use, and return its jsPDF class. */
+function loadJsPDF() {
+  if (globalThis.jspdf?.jsPDF) return Promise.resolve(globalThis.jspdf.jsPDF);
+  jsPDFLoading ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = new URL("../lib/jspdf.umd.min.js", import.meta.url).href;
+    // jsPDF's loader registers itself with an AMD loader instead of as a global if one
+    // is present (some modules add one). Hide it while jsPDF loads so we get the global.
+    const amdDefine = globalThis.define;
+    const hasAMD = typeof amdDefine === "function" && amdDefine.amd;
+    if (hasAMD) globalThis.define = undefined;
+    const restore = () => { if (hasAMD) globalThis.define = amdDefine; };
+    script.onload = () => {
+      restore();
+      if (globalThis.jspdf?.jsPDF) resolve(globalThis.jspdf.jsPDF);
+      else reject(new Error("jsPDF loaded but did not set window.jspdf"));
+    };
+    script.onerror = () => { restore(); reject(new Error(`Could not load ${script.src}`)); };
+    document.head.append(script);
+  }).catch((err) => { jsPDFLoading = null; throw err; });
+  return jsPDFLoading;
+}
+
+/* jsPDF's built-in fonts only cover Western European characters. Swap the symbols
+   the exporter itself uses for plain ones, and anything else outside that set for "?". */
+const PDF_CHAR_MAP = {
+  "\u2014": "-", "\u2013": "-", "\u2212": "-", "\u2018": "'", "\u2019": "'", "\u201C": '"', "\u201D": '"',
+  "\u2026": "...", "\u203A": ">", "\u2039": "<", "\u2022": "-", "\u00A0": " ", "\t": " ", "\r": "",
+  "\u25C6": "(Exp)", "\u25CF": "(Prof)", "\u25D0": "(Half)"
+};
+function pdfText(value) {
+  return String(value ?? "").normalize("NFC").replace(/[\s\S]/gu, (c) => PDF_CHAR_MAP[c] ?? (c.codePointAt(0) > 0xff ? "?" : c));
+}
+
+/** Turn the actor portrait into a small JPEG for the PDF. Returns null if it can't. */
+async function portraitDataURL(src) {
+  if (!src || src.includes("mystery-man")) return null;
+  try {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("portrait timed out")), 4000);
+      img.onload = () => { clearTimeout(timer); resolve(); };
+      img.onerror = () => { clearTimeout(timer); reject(new Error("portrait failed to load")); };
+      img.src = absoluteURL(src);
+    });
+    const size = 240;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, size, size);
+    const scale = Math.max(size / img.naturalWidth, size / img.naturalHeight); // cover-fit, centred
+    const w = img.naturalWidth * scale, h = img.naturalHeight * scale;
+    ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } catch (err) {
+    console.warn(`${MODULE_ID} | Skipping portrait in PDF`, err);
+    return null;
+  }
+}
+
+/**
+ * Build a PDF of the sheet.
+ * @param {object} d   Sheet data from buildSheetData()
+ * @returns {Promise<ArrayBuffer>} the PDF file's bytes
+ */
+export async function toPDF(d, { descriptions = true } = {}) {
+  const JsPDF = await loadJsPDF();
+  const doc = new JsPDF({ unit: "pt", format: "letter", compress: true });
+  doc.setProperties({ title: pdfText(d.name), subject: "Character sheet", creator: "Character Sheet Exporter for Foundry VTT" });
+
+  const INK = [29, 26, 23], MUTED = [107, 99, 91], RULE = [216, 208, 196], ACCENT = [122, 46, 31];
+  const W = doc.internal.pageSize.getWidth();
+  const H = doc.internal.pageSize.getHeight();
+  const M = 40;                 // page margin
+  const CW = W - 2 * M;         // content width
+  const BOTTOM = H - M - 12;    // keep room for the footer
+  let y = M;
+
+  const font = (style = "normal", size = 10, color = INK) => {
+    doc.setFont("helvetica", style);
+    doc.setFontSize(size);
+    doc.setTextColor(...color);
+  };
+  const lineH = (size) => size * 1.3;
+  const ensure = (h) => { if (y + h > BOTTOM) { doc.addPage(); y = M; } };
+  const wrap = (text, width) => doc.splitTextToSize(pdfText(text), width);
+  const writeLines = (lines, x, size) => {
+    for (const line of lines) {
+      ensure(lineH(size));
+      doc.text(line, x, y + size);
+      y += lineH(size);
+    }
+  };
+  const heading = (title) => {
+    ensure(40); // heading plus at least one line under it
+    y += 6;
+    font("bold", 11, ACCENT);
+    doc.text(pdfText(title).toUpperCase(), M, y + 11);
+    doc.setDrawColor(...RULE);
+    doc.setLineWidth(0.6);
+    doc.line(M, y + 15, M + CW, y + 15);
+    y += 22;
+  };
+
+  /* ---- Header ---- */
+  const portrait = await portraitDataURL(d.img);
+  let textX = M;
+  const headTop = y;
+  if (portrait) {
+    doc.addImage(portrait, "JPEG", M, y, 72, 72);
+    doc.setDrawColor(...RULE);
+    doc.setLineWidth(0.6);
+    doc.rect(M, y, 72, 72);
+    textX = M + 86;
+  }
+  font("bold", 22, ACCENT);
+  const nameLines = wrap(d.name, W - M - textX);
+  nameLines.forEach((line, i) => doc.text(line, textX, y + 22 + i * 26));
+  font("italic", 10, MUTED);
+  doc.text(pdfText(`${d.system} · ${d.type}`), textX, y + 22 + nameLines.length * 26 - 6);
+  y = Math.max(portrait ? headTop + 72 : 0, y + 22 + nameLines.length * 26) + 8;
+  doc.setDrawColor(...ACCENT);
+  doc.setLineWidth(1.5);
+  doc.line(M, y, M + CW, y);
+  y += 12;
+
+  /* ---- Summary boxes (3 per row) ---- */
+  if (d.summary.length) {
+    const cols = 3, gap = 8, bw = (CW - gap * (cols - 1)) / cols;
+    for (let i = 0; i < d.summary.length; i += cols) {
+      const row = d.summary.slice(i, i + cols).map((r) => {
+        font("bold", 11);
+        return { label: pdfText(r.label).toUpperCase(), lines: wrap(r.value, bw - 12) };
+      });
+      const bh = 20 + Math.max(...row.map((r) => r.lines.length)) * lineH(11);
+      ensure(bh + gap);
+      row.forEach((r, j) => {
+        const x = M + j * (bw + gap);
+        doc.setDrawColor(...RULE);
+        doc.setLineWidth(0.6);
+        doc.roundedRect(x, y, bw, bh, 3, 3);
+        font("normal", 7, MUTED);
+        doc.text(r.label, x + 6, y + 11);
+        font("bold", 11);
+        r.lines.forEach((line, k) => doc.text(line, x + 6, y + 24 + k * lineH(11)));
+      });
+      y += bh + gap;
+    }
+  }
+
+  /* ---- Ability boxes (up to 6 per row) ---- */
+  if (d.abilities.length) {
+    const cols = Math.min(6, d.abilities.length), gap = 8, bw = (CW - gap * (cols - 1)) / cols, bh = 52;
+    y += 4;
+    for (let i = 0; i < d.abilities.length; i += cols) {
+      ensure(bh + gap);
+      d.abilities.slice(i, i + cols).forEach((a, j) => {
+        const x = M + j * (bw + gap), cx = x + bw / 2;
+        doc.setDrawColor(...RULE);
+        doc.setLineWidth(0.6);
+        doc.roundedRect(x, y, bw, bh, 4, 4);
+        font("normal", 7, MUTED);
+        doc.text(wrap(a.label, bw - 6)[0] ?? "", cx, y + 11, { align: "center" });
+        font("bold", 16);
+        doc.text(pdfText(isBlank(a.score) ? a.mod : a.score), cx, y + 32, { align: "center" });
+        if (!isBlank(a.score)) {
+          font("normal", 9, MUTED);
+          doc.text(pdfText(a.mod), cx, y + 45, { align: "center" });
+        }
+      });
+      y += bh + gap;
+    }
+  }
+
+  /* ---- Key/value sections, two columns per row ---- */
+  const colGap = 24, colW = (CW - colGap) / 2;
+  const layoutRow = (r) => {
+    font("normal", 9);
+    const value = pdfText(r.value);
+    const valueW = doc.getTextWidth(value);
+    if (valueW > colW * 0.5) {
+      // long value: label on its own line, value wrapped under it
+      return { stacked: true, labelLines: wrap(r.label, colW), valueLines: wrap(value, colW - 8) };
+    }
+    return { stacked: false, labelLines: wrap(r.label, colW - valueW - 8), value };
+  };
+  const rowHeight = (row) => (row.stacked ? row.labelLines.length + row.valueLines.length : row.labelLines.length) * lineH(9) + 3;
+  const drawRow = (row, x, top) => {
+    let ly = top;
+    font("normal", 9);
+    row.labelLines.forEach((line) => { doc.text(line, x, ly + 9); ly += lineH(9); });
+    if (row.stacked) {
+      font("normal", 9, MUTED);
+      row.valueLines.forEach((line) => { doc.text(line, x + 8, ly + 9); ly += lineH(9); });
+    } else {
+      font("bold", 9);
+      doc.text(row.value, x + colW, top + 9, { align: "right" });
+    }
+  };
+  for (const sec of d.sections) {
+    heading(sec.title);
+    const rows = sec.rows.map(layoutRow);
+    for (let i = 0; i < rows.length; i += 2) {
+      const pair = rows.slice(i, i + 2);
+      const h = Math.max(...pair.map(rowHeight));
+      ensure(h);
+      pair.forEach((row, j) => drawRow(row, M + j * (colW + colGap), y));
+      doc.setDrawColor(...RULE);
+      doc.setLineWidth(0.4);
+      doc.setLineDashPattern([1, 2], 0);
+      pair.forEach((_, j) => { const x = M + j * (colW + colGap); doc.line(x, y + h - 1, x + colW, y + h - 1); });
+      doc.setLineDashPattern([], 0);
+      y += h + 2;
+    }
+  }
+
+  /* ---- Items ---- */
+  for (const group of d.items) {
+    heading(group.title);
+    for (const it of group.items) {
+      font("bold", 10);
+      const nameText = pdfText(it.name);
+      const nameW = doc.getTextWidth(nameText);
+      const detail = it.detail ? pdfText(` - ${it.detail}`) : "";
+      font("italic", 9, MUTED);
+      const fitsOnOneLine = nameW + doc.getTextWidth(detail) <= CW;
+      if (fitsOnOneLine) {
+        ensure(lineH(10) + 2);
+        font("bold", 10);
+        doc.text(nameText, M, y + 10);
+        if (detail) { font("italic", 9, MUTED); doc.text(detail, M + nameW, y + 10); }
+        y += lineH(10) + 2;
+      } else {
+        font("bold", 10);
+        writeLines(wrap(it.name, CW), M, 10);
+        if (detail) { font("italic", 9, MUTED); writeLines(wrap(it.detail, CW - 12), M + 12, 9); }
+        y += 2;
+      }
+      if (descriptions && it.description) {
+        const text = htmlToText(it.description, { markdown: false });
+        if (text) {
+          font("normal", 8.5, [58, 52, 46]);
+          for (const para of text.split("\n")) {
+            if (!para.trim()) { y += 4; continue; }
+            writeLines(wrap(para, CW - 12), M + 12, 8.5);
+          }
+          y += 4;
+        }
+      }
+    }
+  }
+
+  /* ---- Biography ---- */
+  if (d.biography) {
+    const bio = htmlToText(d.biography, { markdown: false });
+    if (bio) {
+      heading("Biography");
+      font("normal", 10);
+      for (const para of bio.split("\n")) {
+        if (!para.trim()) { y += 5; continue; }
+        writeLines(wrap(para, CW), M, 10);
+      }
+    }
+  }
+
+  /* ---- Footer on every page ---- */
+  const pages = doc.getNumberOfPages();
+  for (let p = 1; p <= pages; p++) {
+    doc.setPage(p);
+    font("normal", 8, MUTED);
+    doc.text(pdfText(`Exported from Foundry VTT · ${d.exported}`), M, H - M + 8);
+    doc.text(`Page ${p} of ${pages}`, W - M, H - M + 8, { align: "right" });
+  }
+
+  return doc.output("arraybuffer");
 }
 
 /* -------------------------------------------- */
@@ -410,11 +704,12 @@ ${autoPrint ? `<script>window.addEventListener("load", () => setTimeout(() => wi
 /**
  * Export an actor.
  * @param {Actor} actor
- * @param {"markdown"|"html"|"print"|"json"} format
+ * @param {"markdown"|"html"|"pdf"|"json"} format   ("print" is accepted as an old name for "pdf")
  * @param {{descriptions?: boolean}} [options]
  */
 export async function exportActor(actor, format = "markdown", { descriptions = true } = {}) {
   const name = slug(actor.name);
+  if (format === "print") format = "pdf"; // old macros and saved settings: never print, make a PDF instead
   switch (format) {
     case "json": {
       const payload = { sheet: buildSheetData(actor), document: actor.toObject() };
@@ -424,13 +719,16 @@ export async function exportActor(actor, format = "markdown", { descriptions = t
     case "html":
       saveFile(toHTML(buildSheetData(actor), { descriptions }), "text/html", `${name}.html`);
       break;
-    case "print": {
-      const win = window.open("", "_blank");
-      if (!win) return ui.notifications.warn(t("PopupBlocked"));
-      win.document.open();
-      win.document.write(toHTML(buildSheetData(actor), { descriptions, autoPrint: true }));
-      win.document.close();
-      return;
+    case "pdf": {
+      ui.notifications.info(t("PDFBuilding", { name: actor.name }));
+      try {
+        const bytes = await toPDF(buildSheetData(actor), { descriptions });
+        saveFile(bytes, "application/pdf", `${name}.pdf`);
+      } catch (err) {
+        console.error(`${MODULE_ID} | PDF export failed`, err);
+        return ui.notifications.error(t("PDFFailed"));
+      }
+      break;
     }
     default:
       saveFile(toMarkdown(buildSheetData(actor), { descriptions }), "text/markdown", `${name}.md`);
@@ -448,8 +746,9 @@ export async function exportAll({ type = "character", descriptions = false } = {
 
 /** Show the format-picker dialog, then export. */
 export async function promptExport(actor) {
-  const fallback = game.settings.get(MODULE_ID, "defaultFormat");
-  const labels = { markdown: t("Markdown"), html: t("HTML"), print: t("Print"), json: t("JSON") };
+  let fallback = game.settings.get(MODULE_ID, "defaultFormat");
+  if (!FORMATS.includes(fallback)) fallback = fallback === "print" ? "pdf" : "markdown"; // old "print" setting
+  const labels = { markdown: t("Markdown"), html: t("HTML"), pdf: t("PDF"), json: t("JSON") };
   const content = `
     <div class="sheet-exporter-dialog">
       <p>${t("Prompt", { name: escapeHTML(actor.name) })}</p>
@@ -503,12 +802,12 @@ Hooks.once("init", () => {
     scope: "client",
     config: true,
     type: String,
-    choices: { markdown: "SHEETEXPORT.Markdown", html: "SHEETEXPORT.HTML", print: "SHEETEXPORT.Print", json: "SHEETEXPORT.JSON" },
+    choices: { markdown: "SHEETEXPORT.Markdown", html: "SHEETEXPORT.HTML", pdf: "SHEETEXPORT.PDF", json: "SHEETEXPORT.JSON" },
     default: "markdown"
   });
 
   // Expose an API for macros: game.modules.get("sheet-exporter").api.exportActor(actor, "html")
-  game.modules.get(MODULE_ID).api = { exportActor, exportAll, promptExport, buildSheetData, toMarkdown, toHTML };
+  game.modules.get(MODULE_ID).api = { exportActor, exportAll, promptExport, buildSheetData, toMarkdown, toHTML, toPDF };
 });
 
 // Header button on Application v1 actor sheets (most v12 systems, pf2e).
