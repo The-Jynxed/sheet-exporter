@@ -4,7 +4,7 @@
  * Adds an "Export Sheet" button to actor sheet headers and the Actors sidebar
  * context menu. Exports to Markdown, standalone HTML, a PDF file download, or
  * JSON. Nothing in this module opens a print dialog or calls window.print().
- * Has dedicated extractors for dnd5e and pf2e, and a generic fallback that
+ * Has dedicated extractors for dnd5e, pf2e and pf1, and a generic fallback that
  * works with any system.
  */
 
@@ -34,11 +34,50 @@ function escapeHTML(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
+/* Names of linked documents, by link address. Filled by cacheLinkNames() before an export. */
+const linkNames = new Map();
+
+/** Turn the inside of a link (@UUID[...], or the older @Compendium[pack.id], @Item[id]) into a full address. */
+function linkUuid(type, inner) {
+  const target = inner.trim().split(/[#\s]/)[0]; // drop an anchor or options such as "inline=true"
+  if (type === "UUID" || type === "Embed") return target;
+  if (type === "Compendium") return `Compendium.${target}`;
+  return CONST.WORLD_DOCUMENT_TYPES?.includes(type) ? `${type}.${target}` : null;
+}
+
+/** Name of a linked document. Undefined when there is no such link, null when its target is gone. */
+function linkName(type, inner) {
+  const uuid = linkUuid(type, inner);
+  if (!uuid) return undefined;
+  if (linkNames.has(uuid)) return linkNames.get(uuid);
+  try { return fromUuidSync(uuid)?.name ?? null; } catch { return null; }
+}
+
+/** Look up the names of links that have no label of their own, so they don't come out as random ids. */
+async function cacheLinkNames(actor) {
+  const text = JSON.stringify(actor.toObject());
+  const uuids = new Set();
+  for (const [, type, inner] of text.matchAll(/@([A-Z]\w+)\[([^\]]+)\](?!\{)/g)) {
+    const uuid = linkUuid(type, inner);
+    if (uuid && !linkNames.get(uuid)) uuids.add(uuid);
+  }
+  await Promise.all([...uuids].map(async (uuid) => {
+    let name = null;
+    try { name = fromUuidSync(uuid)?.name ?? null; } catch { /* not in an index, load it below */ }
+    if (!name) { try { name = (await fromUuid(uuid))?.name ?? null; } catch { name = null; } }
+    linkNames.set(uuid, name);
+  }));
+}
+
 /** Replace Foundry enricher syntax with plain labels so exports read cleanly outside Foundry. */
 function stripEnrichers(html) {
   return String(html ?? "")
     .replace(/@\w+\[[^\]]*\]\{([^}]*)\}/g, "$1") // @UUID[...]{Label} -> Label
-    .replace(/@\w+\[([^\]]*)\]/g, (_, inner) => inner.split(".").pop()) // @Check[...] -> last segment
+    .replace(/@(\w+)\[([^\]]*)\]/g, (_, type, inner) => { // @UUID[...] -> the linked document's name
+      const name = linkName(type, inner);
+      if (name) return escapeHTML(name);
+      return name === null ? "(missing link)" : inner.split(".").pop(); // @Check[...] -> last segment
+    })
     .replace(/\[\[\/?\w*\s*([^\]]*)\]\](?:\{([^}]*)\})?/g, (_, roll, label) => label || roll) // [[/r 1d6]] -> 1d6
     .trim();
 }
@@ -241,6 +280,439 @@ function extractPf2e(actor) {
   return { summary, abilities, sections, items, biography: get(s, "details.biography.backstory") ?? get(s, "details.publicNotes") ?? "" };
 }
 
+/* ---------- Pathfinder 1e ---------- */
+
+/*
+ * Pathfinder 1e works out nearly every total while the world is running and never saves
+ * them, so everything here is read from the live actor and never from toObject().
+ * Written against pf1 12.1. The `??` fallbacks cover where older versions kept a value.
+ */
+
+const pf1Total = (v) => (v && typeof v === "object" ? v.total ?? v.value : v);
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+
+/** Read something that may not exist in another pf1 version without losing the whole sheet. */
+function attempt(fn, fallback = undefined) {
+  try { return fn() ?? fallback; } catch (err) {
+    console.debug(`${MODULE_ID} | skipped a value`, err);
+    return fallback;
+  }
+}
+
+/** Work out a formula that has no dice in it. Returns null when it can't. */
+function evalNumber(formula, rollData) {
+  if (isNum(formula)) return formula;
+  if (isBlank(formula)) return 0;
+  try {
+    const roll = new Roll(String(formula), rollData ?? {});
+    if (!roll.isDeterministic) return null;
+    const total = roll.evaluateSync({ strict: false }).total;
+    return isNum(total) ? total : null;
+  } catch { return null; }
+}
+
+/** Show inline maths such as [[floor(@item.level / 4)]] as its result. Rolls ([[/r 1d6]]) and dice are left alone. */
+function resolveInlineMaths(html, rollData) {
+  if (!html?.includes?.("[[")) return html ?? "";
+  if (typeof rollData === "function") rollData = rollData(); // only built when needed: it is slow on big characters
+  return String(html ?? "").replace(/\[\[(?!\/)((?:[^\[\]]|\[[^\[\]]*\])+)\]\](?:\{([^}]*)\})?/g, (match, formula, label) => {
+    if (label) return label;
+    const n = evalNumber(formula.trim(), rollData);
+    return n === null ? match : String(Math.round(n * 100) / 100);
+  });
+}
+
+function pf1Distance(feet) {
+  const [value, unit] = attempt(() => pf1.utils.convertDistance(feet), null) ?? [feet, "ft"];
+  return `${value} ${unit}`;
+}
+function pf1WeightUnit() {
+  return attempt(() => pf1.utils.getWeightSystem() === "metric", false) ? "kg" : "lbs";
+}
+function pf1Weight(lbs) {
+  const value = attempt(() => pf1.utils.convertWeight(lbs), lbs);
+  return `${Math.round(value * 100) / 100} ${pf1WeightUnit()}`;
+}
+
+/**
+ * Attack bonuses of one action, in order: [24, 24] for two claws, [12, 7] for a BAB +6 fighter.
+ * getAttackSources() is what the sheet's own attack tooltip adds up: size, ability, proficiency,
+ * enhancement, buffs, secondary-attack penalty and anything other modules add.
+ */
+function pf1AttackBonuses(actor, item, action, rollData = action?.getRollData()) {
+  if (!action?.hasAttack) return [];
+  const id = action.id ?? action._id;
+  if (typeof item.getAttackSources !== "function" || typeof action.getAttacks !== "function") return attempt(() => item.getAttackArray(id), []);
+  const base = item.getAttackSources(id).reduce((sum, src) => sum + (evalNumber(src.value, rollData) ?? 0), 0);
+  return action.getAttacks({ full: true, resolve: true }).map((a) => base + (evalNumber(a.bonus, rollData) ?? 0));
+}
+
+function pf1DamageText(action, rollData = action?.getRollData()) {
+  if (!action?.hasDamage) return "";
+  const helper = globalThis.pf1?.utils?.handlebars?.helpers?.actionDamage ?? globalThis.Handlebars?.helpers?.actionDamage;
+  const formula = helper ? attempt(() => String(helper(action, rollData, { hash: {} })), "") : "";
+  if (!formula || formula === "undefined") return "";
+  const ids = new Set((action.damage?.parts ?? []).flatMap((p) => [...(p.types ?? p.type?.values ?? [])]));
+  const types = [...ids].map((id) => attempt(() => pf1.registry.damageTypes.get(id)?.name, null) ?? id);
+  return `${formula}${types.length ? ` ${types.join("/").toLowerCase()}` : ""}${action.isHealing ? " (healing)" : ""}`;
+}
+
+function pf1RangeText(action, rollData = action.getRollData()) {
+  const helper = globalThis.pf1?.utils?.handlebars?.helpers?.actionRange ?? globalThis.Handlebars?.helpers?.actionRange;
+  const text = helper ? attempt(() => String(helper(action, rollData, { hash: {} }) ?? ""), "") : attempt(() => action.getLabels().range, "");
+  return text === "undefined" || text === "null" ? "" : text;
+}
+
+/** One line for one action: "+12/+7 to hit, 1d8+6 slashing, crit 19-20/x2, 5 ft". */
+function pf1ActionText(actor, item, action) {
+  const parts = [];
+  const rollData = action.getRollData();
+  const bonuses = attempt(() => pf1AttackBonuses(actor, item, action, rollData), []);
+  if (bonuses.length) parts.push(`${bonuses.map(signed).join("/")} to hit`);
+  const damage = pf1DamageText(action, rollData);
+  if (damage) parts.push(damage);
+  if (bonuses.length && damage) {
+    const range = action.critRange ?? 20;
+    parts.push(`crit ${range < 20 ? `${range}-20` : "20"}/x${action.ability?.critMult ?? 2}`);
+  }
+  if (action.hasSave) {
+    const dc = attempt(() => action.getDC(), null);
+    if (isNum(dc)) parts.push(`DC ${dc}${action.save?.description ? ` ${action.save.description}` : ""}`);
+  }
+  const weapon = item.type === "attack" || item.type === "weapon";
+  const range = weapon ? pf1RangeText(action, rollData) : attempt(() => action.getLabels().range, "");
+  if (range) parts.push(range);
+  return parts.join(", ");
+}
+
+function pf1Actions(item) {
+  const actions = item.actions;
+  if (!actions) return [];
+  return actions.contents ?? [...(actions.values?.() ?? actions)];
+}
+
+function pf1Uses(item) {
+  if (!attempt(() => item.isCharged, false)) return "";
+  const { charges, maxCharges } = item;
+  const per = item.system.uses?.per;
+  if (!isNum(charges) || per === "single") return "";
+  const period = { round: "/round", minute: "/minute", hour: "/hour", day: "/day", week: "/week", combat: "/combat" }[per] ?? "";
+  return isNum(maxCharges) && maxCharges > 0 ? `${charges} of ${maxCharges} uses${period} left` : `${charges} uses left`;
+}
+
+/** Spellbooks in one shape, whether they are the v12 spellcasting items or the older actor data. */
+function pf1Spellbooks(actor) {
+  const s = actor.system;
+  if (s.spells && actor.items.some((i) => i.type === "spellcasting")) {
+    return Object.entries(s.spells).filter(([, b]) => b && typeof b === "object" && b.identifier).map(([id, book]) => ({
+      id, book, name: actor.items.find((i) => i.type === "spellcasting" && i.system.identifier === id)?.name ?? slugToWords(id)
+    }));
+  }
+  return Object.entries(s.attributes?.spells?.spellbooks ?? {}).filter(([, b]) => b?.inUse)
+    .map(([id, book]) => ({ id, book, name: book.name || book.label || slugToWords(book.class || id) }));
+}
+
+function slugToWords(key) {
+  return String(key).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function pf1SpellbookSection(actor, { id, book, name }, spells) {
+  const rows = [];
+  const cl = pf1Total(book.cl), concentration = pf1Total(book.concentration ?? book.concentrationBonus);
+  if (isNum(cl)) rows.push({ label: "Caster Level", value: cl });
+  if (isNum(concentration)) rows.push({ label: "Concentration", value: signed(concentration) });
+  const ablMod = get(actor, `system.abilities.${book.ability}.mod`) ?? 0;
+  if (book.ability) rows.push({ label: "Casting Ability", value: `${loc(pf1.config.abilities[book.ability] ?? book.ability)} (${signed(ablMod)})` });
+  const asf = pf1Total(book.asf);
+  if (book.asf?.enabled && asf) rows.push({ label: "Arcane Spell Failure", value: `${asf}%` });
+  const usesPoints = book.spellPoints?.enabled ?? book.spellPoints?.useSystem ?? false;
+  if (usesPoints) rows.push({ label: "Spell Points", value: `${book.spellPoints.value ?? 0} of ${book.spellPoints.max ?? 0}` });
+  const dcFormula = book.dc?.formula ?? book.baseDCFormula;
+  const rollData = actor.getRollData();
+  for (let lv = 0; lv <= 9; lv++) {
+    const level = book.levels?.[lv] ?? book.spells?.[`spell${lv}`] ?? {};
+    const known = spells.filter((i) => i.system.spellbook === id && (i.spellLevel ?? i.system.level) === lv).length;
+    const max = isNum(level.max) ? level.max : 0;
+    if (!known && !(max > 0 && lv <= (highestLevel(actor, id, spells)))) continue;
+    const parts = [];
+    if (lv === 0 && !book.cantrips?.limited) parts.push("at will");
+    else if (max > 0 && !usesPoints) parts.push(`${level.value ?? 0} of ${max} ${book.prepared ? "prepared" : "left"}`);
+    const dc = dcFormula ? evalNumber(dcFormula, { ...rollData, sl: lv, ablMod }) : null;
+    if (isNum(dc)) parts.push(`DC ${dc}`);
+    parts.push(`${known} spell${known === 1 ? "" : "s"}`);
+    rows.push({ label: loc(pf1.config.spellLevels?.[lv] ?? `Level ${lv}`), value: parts.join(", ") });
+  }
+  return { title: `Spellcasting: ${name}`, rows };
+}
+function highestLevel(actor, id, spells) {
+  return Math.max(-1, ...spells.filter((i) => i.system.spellbook === id).map((i) => i.spellLevel ?? i.system.level ?? 0));
+}
+
+/** Extra numbers that add-on modules put on a Pathfinder 1e character, when they are there. */
+function pf1AddonSections(actor) {
+  const s = actor.system;
+  const sections = [];
+  const sph = s.spheres;
+  if (sph) {
+    const cls = Object.entries(sph.cl ?? {}), babs = Object.entries(sph.bab ?? {});
+    const has = (k) => (pf1Total(sph.talents?.[k]) ?? 0) > 0;
+    if (cls.concat(babs).some(([k]) => has(k))) {
+      const rows = [];
+      if (isNum(pf1Total(sph.msb))) rows.push({ label: "Magic Skill Bonus", value: signed(pf1Total(sph.msb)) });
+      if (isNum(pf1Total(sph.msd))) rows.push({ label: "Magic Skill Defense", value: pf1Total(sph.msd) });
+      if (isNum(pf1Total(sph.concentration))) rows.push({ label: "Concentration", value: signed(pf1Total(sph.concentration)) });
+      const line = (k, what, v) => ({ label: slugToWords(k), value: `${what} ${pf1Total(v) ?? 0}, ${pf1Total(sph.talents[k])} talent${pf1Total(sph.talents[k]) === 1 ? "" : "s"}` });
+      for (const [k, v] of cls) if (has(k)) rows.push(line(k, "CL", v));
+      for (const [k, v] of babs) if (has(k)) rows.push(line(k, "BAB", v));
+      sections.push({ title: "Spheres", rows });
+    }
+  }
+  const cul = s.cultivation;
+  if (cul && isNum(cul.kiMax) && Object.values(cul).some((v) => v?.rank > 0)) {
+    const rows = cul.kiMax > 0 ? [{ label: "Ki", value: `${cul.ki ?? 0} of ${cul.kiMax}` }] : [];
+    for (const [k, v] of Object.entries(cul)) {
+      if (v?.rank > 0) rows.push({ label: slugToWords(k), value: `potential ${v.potential}, rank ${v.rank}, ${slugToWords(v.ability)} ${signed(v.mod)}` });
+    }
+    sections.push({ title: "Cultivation", rows });
+  }
+  return sections;
+}
+
+function extractPf1(actor) {
+  const s = actor.system;
+  const C = pf1.config;
+  const at = s.attributes ?? {};
+  const rollData = actor.getRollData();
+  const summary = [];
+  const add = (label, value) => { if (!isBlank(value)) summary.push({ label, value }); };
+  // Players must not learn what an unidentified item is by exporting it.
+  const isHidden = (item) => item.system.identified === false && !game.user.isGM;
+  const seen = (item) => (isHidden(item) ? attempt(() => item.getName(true), "Unidentified item") : item.name);
+
+  /* Headline */
+  const classes = actor.items.filter((i) => i.type === "class");
+  add("Class", classes.map((c) => `${c.name} ${attempt(() => c.system.level, 0)}`).join(" / "));
+  add(actor.type === "npc" ? "HD" : "Level", pf1Total(at.hd) || pf1Total(s.details?.level)); // the sheet's own Level box shows hit dice
+  if (actor.type === "npc") add("CR", attempt(() => pf1.utils.CR.fromNumber(pf1Total(s.details?.cr)), null));
+  if (pf1Total(s.details?.mythicTier)) add("Mythic Tier", pf1Total(s.details.mythicTier));
+  add("Race", actor.items.find((i) => i.type === "race")?.name);
+  add("Alignment", loc(C.alignments?.[s.details?.alignment]) ?? s.details?.alignment);
+  const sizeKeys = Object.keys(C.actorSizes ?? {});
+  const size = s.traits?.size;
+  const sizeKey = typeof size === "string" ? size : isNum(size?.value) ? sizeKeys[size.value] : size?.value ?? size?.base;
+  add("Size", loc(C.actorSizes?.[sizeKey]));
+
+  const hp = at.hp ?? {};
+  add("HP", `${hp.value ?? "—"} / ${hp.max ?? "—"}${hp.temp ? ` (+${hp.temp} temp)` : ""}${hp.nonlethal ? ` (${hp.nonlethal} nonlethal)` : ""}`);
+  const wv = attempt(() => game.settings.get("pf1", "healthConfig")[actor.type === "npc" ? "npc" : "pc"].rules.useWoundsAndVigor, false);
+  if (wv) {
+    add("Wounds", `${at.wounds?.value ?? "—"} / ${at.wounds?.max ?? "—"}`);
+    add("Vigor", `${at.vigor?.value ?? "—"} / ${at.vigor?.max ?? "—"}${at.vigor?.temp ? ` (+${at.vigor.temp} temp)` : ""}`);
+  }
+  if (isNum(at.mp?.max) && at.mp.max > 0) add("Mana", `${at.mp.value ?? 0} / ${at.mp.max}${at.mp.temp ? ` (+${at.mp.temp} temp)` : ""}`);
+  add("AC", `${at.ac?.normal?.total ?? "—"} (touch ${at.ac?.touch?.total ?? "—"}, flat-footed ${at.ac?.flatFooted?.total ?? "—"})`);
+  add("CMD", `${at.cmd?.total ?? "—"} (flat-footed ${at.cmd?.flatFootedTotal ?? "—"})`);
+  if (pf1Total(at.sr)) add("Spell Resistance", pf1Total(at.sr));
+  const bab = pf1Total(at.bab);
+  if (isNum(bab)) {
+    const iteratives = [bab];
+    for (let n = bab - 5; n > 0 && iteratives.length < 4; n -= 5) iteratives.push(n);
+    add("BAB", iteratives.map(signed).join("/"));
+  }
+  add("CMB", signed(pf1Total(at.cmb)));
+  add("Initiative", signed(pf1Total(at.init)));
+  const mv = s.movement ?? at.speed ?? {};
+  const speeds = ["land", "climb", "swim", "burrow", "fly"].filter((k) => pf1Total(mv[k]) > 0).map((k) => {
+    let fly = "";
+    if (k === "fly") {
+      const m = mv.fly.maneuverability;
+      const key = typeof m === "string" ? m : Object.entries(C.flyManeuverabilityValues ?? {}).find(([, v]) => v === m)?.[0];
+      if (key) fly = ` (${loc(C.flyManeuverabilities?.[key] ?? key)})`;
+    }
+    return `${k} ${pf1Distance(pf1Total(mv[k]))}${fly}`;
+  });
+  add("Speed", speeds.join(", "));
+
+  /* Abilities. A creature with no score (an undead's Con) shows a dash, as on the sheet. */
+  const abilities = Object.entries(s.abilities ?? {}).map(([key, a]) => {
+    const score = a.total === undefined ? a.value : a.total;
+    return { label: loc(C.abilities?.[key] ?? key.toUpperCase()), score: score === null ? "—" : score, mod: signed(a.mod ?? 0) };
+  });
+
+  /* Sections */
+  const sections = [];
+  const section = (title, rows) => { const kept = rows.filter((r) => r && !isBlank(r.value)); if (kept.length) sections.push({ title, rows: kept }); };
+
+  section("Saving Throws", Object.entries(at.savingThrows ?? {}).map(([k, sv]) => ({ label: loc(C.savingThrows?.[k]?.label ?? C.savingThrows?.[k] ?? k), value: signed(pf1Total(sv)) })));
+
+  const shared = (at.attack?.shared ?? 0) + (at.attack?.general ?? 0) + (C.sizeMods?.[sizeKey] ?? 0);
+  const mod = (k) => get(s, `abilities.${k}.mod`) ?? 0;
+  const attackRows = [
+    { label: "Melee (basic)", value: signed(shared + (at.attack?.melee ?? 0) + mod(at.attack?.meleeAbility ?? "str")) },
+    { label: "Ranged (basic)", value: signed(shared + (at.attack?.ranged ?? 0) + mod(at.attack?.rangedAbility ?? "dex")) }
+  ];
+  for (const item of actor.items.filter((i) => i.type === "attack" || i.type === "weapon").sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0))) {
+    const actions = pf1Actions(item);
+    for (const action of actions) {
+      const text = attempt(() => pf1ActionText(actor, item, action), "");
+      const many = actions.length > 1 && action.name && action.name !== item.name;
+      const off = item.type === "weapon" && item.system.equipped === false ? " (not equipped)" : "";
+      if (text) attackRows.push({ id: `${item.id}.${action.id ?? action._id}`, label: `${seen(item)}${many ? `: ${action.name}` : ""}${off}`, value: text });
+    }
+  }
+  section("Attacks", attackRows);
+
+  const skillIds = attempt(() => actor.allSkills, Object.keys(s.skills ?? {}));
+  // In pf1 12 skills are items. If a skill is on the actor twice, only the first copy gets
+  // totals and shows on the sheet, while getSkillInfo() returns the empty second one.
+  const skillItems = new Map();
+  for (const i of actor.items) {
+    const id = i.type === "skill" ? i.system.fullIdentifier ?? i.system.identifier : null;
+    if (id && !skillItems.has(id)) skillItems.set(id, i.system);
+  }
+  const skills = skillIds.map((id) => attempt(() => {
+    const sk = skillItems.get(id) ?? actor.getSkillInfo(id);
+    const notes = [];
+    if (sk.rank) notes.push(`${sk.rank} rank${sk.rank === 1 ? "" : "s"}`);
+    if (sk.cs) notes.push("class skill");
+    if (sk.rt && !sk.rank) notes.push("trained only");
+    return { id, label: sk.fullName ?? sk.name ?? id, value: `${signed(sk.mod)}${notes.length ? ` (${notes.join(", ")})` : ""}` };
+  }, null)).filter(Boolean).sort((a, b) => a.label.localeCompare(b.label));
+  section("Skills", skills);
+
+  const names = (trait) => attempt(() => (trait?.names ? [...trait.names] : [...(trait?.value ?? []), trait?.custom].filter(Boolean)).join(", "), "");
+  const resist = (key) => attempt(() => Object.values(actor.parseResistances(key)).join(", "), "");
+  const senses = Object.entries(s.traits?.senses ?? {}).map(([k, v]) => {
+    const label = loc(C.senses?.[k]) ?? k;
+    if (k === "custom") return v || null;
+    if (k === "ll") return v?.enabled ? label : null;
+    if (v === true) return label;
+    const n = pf1Total(v);
+    return isNum(n) && n > 0 ? `${label} ${pf1Distance(n)}` : null;
+  }).filter(Boolean).join(", ");
+  section("Defenses and Traits", [
+    { label: "Senses", value: senses },
+    { label: "Damage Reduction", value: resist("dr") },
+    { label: "Energy Resistance", value: resist("eres") },
+    { label: "Condition Resistance", value: s.traits?.cres },
+    { label: "Damage Immunity", value: names(s.traits?.di) },
+    { label: "Condition Immunity", value: names(s.traits?.ci) },
+    { label: "Vulnerability", value: names(s.traits?.dv) },
+    { label: "Regeneration", value: s.traits?.regen },
+    { label: "Fast Healing", value: s.traits?.fastHealing },
+    { label: "Hardness", value: s.traits?.hardness || "" },
+    { label: "Negative Levels", value: at.energyDrain || "" },
+    { label: "Reach", value: isNum(s.traits?.reach?.total?.melee) ? pf1Distance(s.traits.reach.total.melee) : "" },
+    { label: "Armor Check Penalty", value: pf1Total(at.acp) ? `-${Math.abs(pf1Total(at.acp))}` : "" },
+    { label: "Max Dex Bonus", value: isNum(at.maxDexBonus) ? signed(at.maxDexBonus) : "" },
+    { label: "Creature Type", value: [names(s.traits?.creatureTypes), names(s.traits?.creatureSubtypes)].filter(Boolean).join(": ") },
+    { label: "Languages", value: names(s.traits?.languages) },
+    { label: "Weapon Proficiencies", value: names(s.traits?.weaponProf) },
+    { label: "Armor Proficiencies", value: names(s.traits?.armorProf) }
+  ]);
+
+  const harm = Object.entries(s.abilities ?? {}).flatMap(([k, a]) => [["damage", "damage"], ["drain", "drain"], ["userPenalty", "penalty"]]
+    .filter(([p]) => a[p]).map(([p, word]) => ({ label: `${loc(C.abilities?.[k] ?? k)} ${word}`, value: Math.abs(a[p]) })));
+  section("Ability Damage, Drain and Penalties", harm);
+
+  const spells = actor.items.filter((i) => i.type === "spell");
+  for (const book of pf1Spellbooks(actor)) {
+    if (!spells.some((i) => i.system.spellbook === book.id)) continue;
+    const sec = attempt(() => pf1SpellbookSection(actor, book, spells), null);
+    if (sec) sections.push(sec);
+  }
+  sections.push(...attempt(() => pf1AddonSections(actor), []));
+
+  const active = [...(actor.statuses ?? [])].map((id) => attempt(() => pf1.registry.conditions.get(id)?.name, null)).filter(Boolean);
+  const buffs = actor.items.filter((i) => i.type === "buff" && i.isActive).map((i) => i.name);
+  section("Active Right Now", [{ label: "Buffs", value: buffs.join(", ") }, { label: "Conditions", value: active.join(", ") }]);
+
+  section("Money", [["currency", ""], ["altCurrency", "weightless "]].flatMap(([key, word]) =>
+    Object.entries(s[key] ?? {}).filter(([, v]) => v).map(([k, v]) => ({ label: `${word}${k}`.replace(/^\w/, (c) => c.toUpperCase()), value: v.toLocaleString() }))));
+
+  const enc = at.encumbrance ?? {};
+  section("Carrying", [
+    { label: "Carried", value: isNum(enc.carriedWeight) ? `${Math.round(enc.carriedWeight * 100) / 100} ${pf1WeightUnit()}` : "" },
+    ...["light", "medium", "heavy"].map((k) => ({ label: `${slugToWords(k)} load up to`, value: isNum(enc.levels?.[k]) ? `${enc.levels[k]} ${pf1WeightUnit()}` : "" }))
+  ]);
+
+  const d = s.details ?? {};
+  section("Details", [
+    { label: "Experience", value: isNum(d.xp?.value) && d.xp.value ? `${d.xp.value.toLocaleString()}${isNum(d.xp.max) ? ` of ${d.xp.max.toLocaleString()}` : ""}` : "" },
+    ...["gender", "age", "height", "weight", "deity"].map((k) => ({ label: slugToWords(k), value: typeof d[k] === "string" ? d[k] : "" }))
+  ]);
+
+  /* Items. Skills and spellbooks are items in pf1 12, and are already covered above. */
+  const books = Object.fromEntries(pf1Spellbooks(actor).map((b) => [b.id, b.name]));
+  const groupOf = (item) => {
+    if (item.type === "feat") return loc(C.featTypesPlurals?.[item.subType] ?? C.featTypes?.[item.subType]) ?? itemTypeLabel("feat");
+    if (item.type === "spell") return `Spells: ${books[item.system.spellbook] ?? slugToWords(item.system.spellbook ?? "other")}, ${loc(C.spellLevels?.[item.spellLevel ?? item.system.level] ?? "")}`;
+    return itemTypeLabel(item.type);
+  };
+  const order = ["class", "race", "feat", "spell", "attack", "weapon", "equipment", "implant", "consumable", "ammo", "container", "loot", "buff"];
+  const rank = (i) => { const n = order.indexOf(i.type); return n < 0 ? order.length : n; };
+  const groups = new Map();
+  const listed = actor.items.filter((i) => i.type !== "skill" && i.type !== "spellcasting").sort((a, b) =>
+    rank(a) - rank(b)
+    || (a.type === "spell" ? String(a.system.spellbook).localeCompare(String(b.system.spellbook)) || (a.spellLevel ?? 0) - (b.spellLevel ?? 0) || a.name.localeCompare(b.name) : 0)
+    || (a.sort ?? 0) - (b.sort ?? 0) || a.name.localeCompare(b.name));
+  for (const item of listed) {
+    const title = groupOf(item);
+    if (!groups.has(title)) groups.set(title, []);
+    const hidden = isHidden(item);
+    const text = hidden ? get(item, "system.description.unidentified") : get(item, "system.description.value");
+    groups.get(title).push({ id: item.id, name: seen(item), detail: attempt(() => pf1ItemDetail(actor, item, hidden), genericItemDetail(item)), description: resolveInlineMaths(text, () => attempt(() => item.getRollData(), rollData)) });
+  }
+  const items = [...groups].map(([title, list]) => ({ title, items: list }));
+
+  const bio = resolveInlineMaths(get(s, "details.biography.value") ?? "", rollData);
+  const notes = resolveInlineMaths(get(s, "details.notes.value") ?? "", rollData);
+  return { summary, abilities, sections, items, biography: [bio, notes && `<h3>Notes</h3>${notes}`].filter(Boolean).join("\n") };
+}
+
+function pf1ItemDetail(actor, item, hidden) {
+  const sys = item.system, parts = [];
+  if (item.type === "class") {
+    parts.push(`level ${sys.level ?? 0}`);
+    const kind = loc(pf1.config.classTypes?.[item.subType]);
+    if (kind) parts.push(kind);
+    if (isNum(sys.hd) && sys.hd > 0) parts.push(`d${sys.hd} hit die`);
+    if (isNum(sys.hp) && sys.hp > 0) parts.push(`${sys.hp} HP from this class`);
+    return parts.join(", ");
+  }
+  if (item.type === "buff") {
+    parts.push(item.isActive ? "ACTIVE" : "off");
+    if (sys.level) parts.push(`level ${sys.level}`);
+  }
+  if (item.type === "spell") {
+    const book = pf1Spellbooks(actor).find((b) => b.id === sys.spellbook)?.book;
+    const prepared = book?.prepared ?? (book?.spellPreparationMode && book.spellPreparationMode !== "spontaneous");
+    const prep = sys.preparation ?? {};
+    if (prepared && (item.spellLevel ?? sys.level) > 0) parts.push(`${prep.value ?? 0} of ${prep.max ?? 0} prepared`);
+    if (sys.atWill) parts.push("at will");
+    const school = loc(pf1.config.spellSchools?.[sys.school]);
+    if (school) parts.push(school);
+  }
+  if (isNum(sys.quantity) && sys.quantity !== 1) parts.push(`×${sys.quantity}`);
+  if (sys.equipped) parts.push("equipped");
+  if (hidden) return parts.concat("unidentified").join(", ");
+  if (item.type === "feat" && attempt(() => item.isActive, true) === false) parts.push("turned off");
+  if (item.type === "equipment" && (sys.armor?.total ?? sys.armor?.value) && (item.subType === "armor" || item.subType === "shield")) {
+    parts.push(`${signed(sys.armor.total ?? sys.armor.value + (sys.armor.enh ?? 0))} AC`);
+    if (isNum(sys.armor.dex)) parts.push(`max Dex ${signed(sys.armor.dex)}`);
+    if (sys.armor.acp) parts.push(`check penalty -${Math.abs(sys.armor.acp)}`);
+  }
+  if (item.type !== "spell") { const uses = pf1Uses(item); if (uses) parts.push(uses); }
+  if (item.type !== "attack" && item.type !== "weapon") {
+    const action = attempt(() => item.defaultAction, null);
+    const text = action && (action.hasAttack || action.hasDamage || action.hasSave || item.type === "spell") ? attempt(() => pf1ActionText(actor, item, action), "") : "";
+    if (text) parts.push(text);
+  }
+  const weight = sys.weight?.total;
+  if (attempt(() => item.isPhysical, false) && isNum(weight) && weight > 0) parts.push(pf1Weight(weight));
+  return parts.join(", ");
+}
+
 /* ---------- Generic (any system) ---------- */
 
 /** Walk system data and collect readable leaf values, grouped by top-level key. */
@@ -280,7 +752,7 @@ function extractGeneric(actor) {
   return { summary: [], abilities: [], sections, items: buildItems(actor), biography };
 }
 
-const EXTRACTORS = { dnd5e: extractDnd5e, pf2e: extractPf2e };
+const EXTRACTORS = { dnd5e: extractDnd5e, pf2e: extractPf2e, pf1: extractPf1 };
 
 /** Build a normalized, system-independent model of an actor's sheet. */
 export function buildSheetData(actor) {
@@ -346,7 +818,7 @@ export function toHTML(d, { descriptions = true } = {}) {
   const e = escapeHTML;
   const summary = d.summary.map((r) => `<div class="stat"><span>${e(r.label)}</span><strong>${e(r.value)}</strong></div>`).join("");
   const abilities = d.abilities.map((a) => `<div class="ability"><span>${e(a.label)}</span><strong>${e(isBlank(a.score) ? a.mod : a.score)}</strong>${isBlank(a.score) ? "" : `<em>${e(a.mod)}</em>`}</div>`).join("");
-  const sections = d.sections.map((sec) => `<section class="table"><h2>${e(sec.title)}</h2><table>${sec.rows.map((r) => `<tr><td>${e(r.label)}</td><td>${e(r.value)}</td></tr>`).join("")}</table></section>`).join("");
+  const sections = d.sections.map((sec) => `<section class="table"><h2>${e(sec.title)}</h2><table>${sec.rows.map((r) => `<tr><td>${e(r.label)}</td><td${String(r.value).length > 40 ? ' class="long"' : ""}>${e(r.value)}</td></tr>`).join("")}</table></section>`).join("");
   const items = d.items.map((g) => `<section class="items"><h2>${e(g.title)}</h2><ul>${g.items.map((it) => `<li><strong>${e(it.name)}</strong>${it.detail ? ` <span class="detail">${e(it.detail)}</span>` : ""}${descriptions && it.description ? `<div class="desc">${sanitizeHTML(it.description)}</div>` : ""}</li>`).join("")}</ul></section>`).join("");
   const bio = d.biography ? `<section class="bio"><h2>Biography</h2>${sanitizeHTML(d.biography)}</section>` : "";
   const img = d.img && !d.img.includes("mystery-man") ? `<img class="portrait" src="${e(absoluteURL(d.img))}" alt="">` : "";
@@ -379,6 +851,7 @@ export function toHTML(d, { descriptions = true } = {}) {
   table { width: 100%; border-collapse: collapse; }
   td { padding: .15rem .3rem; border-bottom: 1px dotted var(--rule); vertical-align: top; }
   td:last-child { text-align: right; white-space: nowrap; }
+  td.long { white-space: normal; }
   ul { padding-left: 1.1rem; margin: 0; }
   li { margin: .3rem 0; }
   .detail { color: var(--muted); font-style: italic; }
@@ -710,6 +1183,7 @@ export async function toPDF(d, { descriptions = true } = {}) {
 export async function exportActor(actor, format = "markdown", { descriptions = true } = {}) {
   const name = slug(actor.name);
   if (format === "print") format = "pdf"; // old macros and saved settings: never print, make a PDF instead
+  await cacheLinkNames(actor);
   switch (format) {
     case "json": {
       const payload = { sheet: buildSheetData(actor), document: actor.toObject() };
@@ -739,6 +1213,7 @@ export async function exportActor(actor, format = "markdown", { descriptions = t
 /** Export every character the user can see into a single Markdown file. */
 export async function exportAll({ type = "character", descriptions = false } = {}) {
   const actors = game.actors.filter((a) => (!type || a.type === type) && a.testUserPermission(game.user, "OBSERVER"));
+  if (descriptions) for (const a of actors) await cacheLinkNames(a);
   const md = actors.map((a) => toMarkdown(buildSheetData(a), { descriptions })).join("\n\n---\n\n");
   saveFile(md, "text/markdown", `${slug(game.world.title)}_characters.md`);
   ui.notifications.info(t("Exported", { name: `${actors.length} actors`, format: "MARKDOWN" }));
@@ -807,7 +1282,7 @@ Hooks.once("init", () => {
   });
 
   // Expose an API for macros: game.modules.get("sheet-exporter").api.exportActor(actor, "html")
-  game.modules.get(MODULE_ID).api = { exportActor, exportAll, promptExport, buildSheetData, toMarkdown, toHTML, toPDF };
+  game.modules.get(MODULE_ID).api = { exportActor, exportAll, promptExport, buildSheetData, cacheLinkNames, toMarkdown, toHTML, toPDF };
 });
 
 // Header button on Application v1 actor sheets (most v12 systems, pf2e).

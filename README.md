@@ -7,7 +7,7 @@ Export any actor's character sheet to:
 - **PDF** (`.pdf`): a styled sheet saved straight to a PDF file. It downloads like the other formats. Nothing opens a print dialog or sends anything to a printer.
 - **JSON** (`.json`): a simplified sheet summary plus the full actor document
 
-Works with any game system. **D&D 5e** and **Pathfinder 2e** get dedicated layouts (class/level, HP, AC, abilities, saves, skills, spells, inventory). Other systems use a generic layout that lists the system's data fields and groups items by type.
+Works with any game system. **Pathfinder 1e**, **D&D 5e** and **Pathfinder 2e** get dedicated layouts (class/level, HP, AC, abilities, saves, skills, spells, inventory). The Pathfinder 1e layout reads the same finished totals the character sheet shows, so buffs that are switched on are included; the export lists them under *Active Right Now*. Other systems use a generic layout that lists the system's data fields and groups items by type.
 
 ## Install
 
@@ -45,4 +45,4 @@ api.exportAll({ type: "character" });                              // every visi
 
 ## Compatibility
 
-Foundry v12, v13 and v14.
+Foundry v12, v13 and v14. The Pathfinder 1e layout was checked with Pathfinder 1e 12.1 on Foundry v14.
